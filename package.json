@@ -1,0 +1,15 @@
+{
+  "name": "smp-phone-relay",
+  "version": "1.0.0",
+  "description": "Relay server for the SMP Phone Minecraft mod: texts, contacts and voice calls across any server.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
