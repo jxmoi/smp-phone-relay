@@ -31,6 +31,10 @@ const byUuid = new Map();    // uuid -> ws
 const queued = new Map();    // lowercase name -> [{from, text, ts}]
 const calls = new Map();     // uuid -> { peer, state, timer }
 const groups = new Map();    // where (server address) -> Set<ws>
+// Blockgram photo posts (kept in memory; authors re-upload their own posts when they reconnect)
+const posts = new Map();     // id -> { id, author, caption, ts, img: Buffer, likes: Set<lowercase name> }
+const MAX_POSTS = 200;
+const MAX_IMG = 160 * 1024;
 
 const lc = (s) => String(s || "").toLowerCase();
 function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
@@ -87,6 +91,19 @@ function pushNearby(key) {
       list: [...g].filter((o) => o !== ws).map((o) => ({ uuid: o.uuid, name: o.name, phoneOut: !!o.phoneOut })),
     });
   }
+}
+
+// ---------------------------------------------------------------- Blockgram
+
+function postMeta(p, viewer) {
+  return { id: p.id, author: p.author, caption: p.caption, ts: p.ts, likes: p.likes.size, liked: p.likes.has(lc(viewer)) };
+}
+// You see your own posts and posts from people in your contacts.
+function canSee(viewerWs, author) {
+  return lc(viewerWs.name) === lc(author) || (viewerWs.watch && viewerWs.watch.has(lc(author)));
+}
+function broadcastPost(p, type) {
+  for (const ws of byName.values()) if (canSee(ws, p.author)) send(ws, { t: type, post: postMeta(p, ws.name) });
 }
 
 // ---------------------------------------------------------------- calls
@@ -225,6 +242,47 @@ wss.on("connection", (ws) => {
         send(peer, { t: "connected", with: ws.name, video: c.video });
         statusChanged(ws.name);
         statusChanged(peer.name);
+        break;
+      }
+      case "post": {
+        const id = String(m.id || "").slice(0, 40);
+        if (!id || posts.has(id)) break; // already have it (authors re-send their posts on reconnect)
+        let img;
+        try { img = Buffer.from(String(m.img || ""), "base64"); } catch { break; }
+        if (img.length < 100 || img.length > MAX_IMG) return send(ws, { t: "error", msg: "That photo is too big to post." });
+        const p = { id, author: ws.name, caption: String(m.caption || "").replace(/[\u0000-\u001f\u00a7]/g, "").slice(0, 200),
+          ts: Math.min(Number(m.ts) || Date.now(), Date.now()), img, likes: new Set((m.likes || []).map(lc).slice(0, 500)) };
+        posts.set(id, p);
+        if (posts.size > MAX_POSTS) {
+          const oldest = [...posts.values()].sort((a, b) => a.ts - b.ts)[0];
+          posts.delete(oldest.id);
+        }
+        broadcastPost(p, "post");
+        break;
+      }
+      case "feed": {
+        const list = [...posts.values()].filter((p) => canSee(ws, p.author)).sort((a, b) => b.ts - a.ts).slice(0, 100);
+        send(ws, { t: "feed", posts: list.map((p) => postMeta(p, ws.name)) });
+        break;
+      }
+      case "img": {
+        const p = posts.get(String(m.id || ""));
+        if (p && canSee(ws, p.author)) send(ws, { t: "img", id: p.id, data: p.img.toString("base64") });
+        break;
+      }
+      case "like": {
+        const p = posts.get(String(m.id || ""));
+        if (!p || !canSee(ws, p.author)) break;
+        const me = lc(ws.name);
+        if (p.likes.has(me)) p.likes.delete(me); else p.likes.add(me);
+        broadcastPost(p, "postupdate");
+        break;
+      }
+      case "delpost": {
+        const p = posts.get(String(m.id || ""));
+        if (!p || lc(p.author) !== lc(ws.name)) break;
+        posts.delete(p.id);
+        for (const o of byName.values()) if (canSee(o, p.author)) send(o, { t: "postgone", id: p.id });
         break;
       }
       case "decline": endCall(ws.uuid, "Call declined."); break;
